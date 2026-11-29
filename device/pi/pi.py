@@ -53,6 +53,7 @@ DRY_T, DRY_RH = 30, 40                  # 이만큼 덥고 건조하면 물을 �
 DRY_EXTRA_DEFAULT = False               # 급수 시점은 서버의 급수 예측(hub)이 정한다 — 겹치지 않게 '한 번 더' 는 기본으로 끈다
 DRY_EXTRA = E("DRY_EXTRA", "1" if DRY_EXTRA_DEFAULT else "0") == "1"     # 서버 없이 혼자 돌릴 때는 pi.env 에 DRY_EXTRA=1
 FALLBACK_H = 24                         # 이만큼 물을 한 번도 안 줬으면 (서버가 멈췄을 때) Pi 가 한 번 준다
+EXTRA_RETRY_S = 3600                     # 비상 급수 · '한 번 더' 가 막혔으면(물통이 빔 등) 이만큼 쉬었다가 다시
 
 # 맥북에서 바꾸는 설정 (state.json 에 저장되어 다시 켜도 남는다)
 S = {"light": "auto", "start": "06:00", "hours": 16.0, "fan": "auto", "times": [], "each": 25.0, "flow": 0.0,
@@ -186,7 +187,7 @@ def home():
     그 사이에 서 있다가 출발할 수도 있어서, '충분히 벗어났다가 다시 만난 맨 앞 끝'만 원점으로 친다.
     그래서 자석 위나 근처에서 출발하면 한 바퀴를 돌아서 온다."""
     global POS
-    n = STEPS + 1200
+    n = 2 * STEPS                       # 두 바퀴까지 (회전판이 많이 밀려도 원점을 찾게)
     moved = turn(n, lambda on, away: on and away >= CLEAR, delay=STEP_S + 0.001)
     if moved >= n:
         raise Oops("원점 센서가 계속 켜져 있어요 — 자석이 멀리 있는데도 그렇다면 pi/pi.env 의 HOME_ON 을 1 로 바꾸세요. "
@@ -206,7 +207,46 @@ def goto(deg):
     return moved
 
 
+def step(deg):
+    """deg 만큼 더 돈다. 도는 중에 원점(자석)을 다시 만나면 거기서 멈춘다 → (돈 스텝, 원점에 닿았나).
+    스캔은 이것으로 '자석을 다시 만날 때까지' 찍는다 — 회전판이 밀려도 한 바퀴를 빠짐없이 찍는다."""
+    global POS
+    if POS is None:
+        home()
+    hit = []
+
+    def until(on, away):
+        if on and away >= CLEAR:
+            hit.append(True)
+        return bool(hit)
+
+    moved = turn(round(deg / 360 * STEPS), until)
+    POS = 0 if hit else (POS + moved) % STEPS
+    return moved, bool(hit)
+
+
 # ───────────── 카메라 · 온습도 ─────────────
+def focus(cam):
+    """초점을 맞출 수 있는 카메라(Camera Module 3)면 한 번 맞추고 그대로 둔다. Rev 1.3 처럼 고정 초점이면 아무것도 안 한다.
+    picamera2 는 Camera Module 3 의 초점을 스스로 맞추지 않는다 (렌즈가 먼 곳에 맞춰진 채라 가까운 화분이 흐리다).
+    pi.env 의 FOCUS_CM 을 적으면 그 거리(cm)에 고정, 비우면 켤 때 화분에 자동으로 한 번."""
+    if "LensPosition" not in getattr(cam, "camera_controls", {}):
+        return
+    try:
+        from libcamera import controls
+        if E("FOCUS_CM"):
+            cam.set_controls({"AfMode": controls.AfModeEnum.Manual, "LensPosition": 100.0 / float(E("FOCUS_CM"))})
+            time.sleep(0.5)
+        elif hasattr(cam, "autofocus_cycle"):
+            cam.set_controls({"AfMode": controls.AfModeEnum.Auto})
+            cam.autofocus_cycle()
+        else:                           # 옛 picamera2: 계속 맞추게 두고 잠깐 기다린다
+            cam.set_controls({"AfMode": controls.AfModeEnum.Continuous})
+            time.sleep(2)
+    except Exception as e:              # 초점을 못 맞춰도 사진은 찍는다
+        print("초점 맞추기 실패:", e, file=sys.stderr)
+
+
 def photo():
     global CAM
     with LOCK["cam"]:
@@ -215,7 +255,9 @@ def photo():
             try:
                 from picamera2 import Picamera2
                 cam = Picamera2()
-                cam.configure(cam.create_still_configuration(main={"size": (1296, 972)}))
+                sw, sh = getattr(cam, "sensor_resolution", (2592, 1944))
+                size = (1296, 972) if abs(sw / sh - 4 / 3) < 0.1 else (1536, 864)    # 센서 비율 그대로 (16:9 를 4:3 으로 자르면 화각이 준다)
+                cam.configure(cam.create_still_configuration(main={"size": size}))
                 cam.start()
             except Exception as e:      # 카메라가 안 보인다 (리본이 덜 꽂혔거나 뒤집혔을 때가 가장 많다)
                 if cam is not None:
@@ -225,6 +267,7 @@ def photo():
                         pass
                 raise Oops(f"카메라가 안 켜져요 — Pi 를 끄고 리본 케이블이 끝까지, 맞는 방향으로 꽂혔는지 보세요 ({type(e).__name__}: {e})")
             time.sleep(2)               # 자동 노출 · 화이트밸런스가 자리 잡을 때까지
+            focus(cam)
             CAM = cam
         buf = io.BytesIO()
         CAM.capture_file(buf, format="jpeg")
@@ -330,19 +373,28 @@ def tick():
         except Oops as e:
             log("water", {"ts": iso(), "ml": 0, "by": "schedule", "skipped": str(e)})
     if extra:
-        by = "auto" if extra == "dry" else "fallback"
-        try:
-            dose = water(ml=S["each"], by=by)
-            did("water", f"물: 덥고 건조해서 {dose['ml']:g} mL 를 한 번 더 줬어요 ({T:g} °C · {RH:g} %)" if extra == "dry"
-                else f"물: {FALLBACK_H}시간 동안 급수가 없어 {dose['ml']:g} mL 를 줬어요 (비상 급수 — 서버의 급수 예측을 확인하세요)")
-        except Oops as e:
-            log("water", {"ts": iso(), "ml": 0, "by": by, "skipped": str(e)})
+        give_extra(extra, T, RH)
+
+
+def give_extra(extra, T, RH):
+    by = "auto" if extra == "dry" else "fallback"
+    try:
+        dose = water(ml=S["each"], by=by)
+        did("water", f"물: 덥고 건조해서 {dose['ml']:g} mL 를 한 번 더 줬어요 ({T:g} °C · {RH:g} %)" if extra == "dry"
+            else f"물: {FALLBACK_H}시간 동안 급수가 없어 {dose['ml']:g} mL 를 줬어요 (비상 급수 — 서버의 급수 예측을 확인하세요)")
+    except Oops as e:                                           # 물통이 비었거나 하루 한도 — 2초마다 다시 해서 기록이 쌓이지 않게 1시간 쉰다
+        S["extra_fail"] = iso()
+        save()
+        log("water", {"ts": iso(), "ml": 0, "by": by, "skipped": str(e)})
 
 
 def extra_watering(t, T, RH, due):
     """시간표 밖의 급수 → 'fallback' (FALLBACK_H 동안 물을 안 줌 — 서버가 멈췄을 때) · 'dry' (덥고 건조, DRY_EXTRA 일 때만) · None.
     평소의 급수 시점은 서버의 급수 예측(hub)이 water 명령으로 정한다."""
     if not S["flow"] or S["stopped"] or due:
+        return None
+    fail = S.get("extra_fail")
+    if fail and (t - datetime.fromisoformat(fail)).total_seconds() < EXTRA_RETRY_S:
         return None
     ref = S.get("last_given") or S.get("watch_from")
     if ref and (t - datetime.fromisoformat(ref)).total_seconds() / 3600 >= FALLBACK_H:
@@ -440,8 +492,11 @@ def handle(path, q):
         return state()
     if path == "/off":                  # 안전하게 끄기 — 브라우저로 http://<Pi>:8765/off 또는 off.sh
         return power_off()
+    if path == "/climate" and PI != 1:  # 온습도 센서를 Pi ② 에 달았을 때 — Pi ① 이 SENSOR=cmd 로 여기서 읽어 간다
+        read_sensor()
+        return {"ok": C["error"] is None, **C}
     if PI != 1:
-        raise Oops("이 Pi 는 카메라만 맡아요 (PI=2)")
+        raise Oops("이 Pi 는 카메라 · 온습도만 맡아요 (PI=2)")
     if path in ("/light", "/fan"):
         name, mode = path[1:], q.get("mode", "")
         if mode not in ("", "on", "off", "auto"):
@@ -491,6 +546,10 @@ def handle(path, q):
         with LOCK["motor"]:
             moved = home() if path == "/home" else goto(float(q.get("deg", 0)))
         return {"ok": True, "deg": round(POS / STEPS * 360, 1), "moved_deg": round((moved or 0) / STEPS * 360, 1)}
+    if path == "/step":                 # 스캔: 30° 씩 더 돌다가 자석(원점)을 다시 만나면 멈춘다
+        with LOCK["motor"]:
+            moved, hit = step(min(90.0, float(q.get("deg", 30))))
+        return {"ok": True, "deg": round(POS / STEPS * 360, 1), "moved_deg": round(moved / STEPS * 360, 1), "home": hit}
     if path == "/hold":                 # 스캔하는 동안 조명 켜고 팬 끄기. sec=0 이면 풀기
         HOLD = time.time() + min(900.0, float(q.get("sec", 0)))
         tick()

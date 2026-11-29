@@ -27,9 +27,9 @@ if [ "$N" = 1 ]; then
   # 릴레이는 LOW 에 켜진다 → 전원이 들어온 순간부터 세 핀(팬 5 · 조명 12 · 펌프 17)을 띄워 둔다 (프로그램이 뜨기 전에 펌프가 돌지 않게)
   sudo sed -i 's/^gpio=12,13,17=ip,np/gpio=5,12,17=ip,np/' "$BOOT"          # 팬이 GPIO13 이던 때의 줄을 고친다
   grep -q '^gpio=5,12,17=' "$BOOT" || printf '\n[all]\n# GreenTwin: 릴레이 핀을 부팅 때부터 꺼 둔다\ngpio=5,12,17=ip,np\n' | sudo tee -a "$BOOT" >/dev/null
-  # 온습도 센서 DHT11 · DHT22 (DATA = GPIO 4) 를 커널이 읽게 한다
-  grep -q '^dtoverlay=dht11' "$BOOT" || printf '\n[all]\n# GreenTwin: 온습도 센서\ndtoverlay=dht11,gpiopin=4\n' | sudo tee -a "$BOOT" >/dev/null
 fi
+# 온습도 센서 DHT11 · DHT22 (DATA = GPIO 4) 를 커널이 읽게 한다 — 센서를 Pi ② 에 달아도 된다 (그러면 Pi ① 의 pi.env 에 SENSOR=cmd)
+grep -q '^dtoverlay=dht11' "$BOOT" || printf '\n[all]\n# GreenTwin: 온습도 센서\ndtoverlay=dht11,gpiopin=4\n' | sudo tee -a "$BOOT" >/dev/null
 
 sed -e "s#/home/pi/greentwin#$ROOT#g" -e "s#^User=pi#User=$WHO#" "$ROOT/pi/greentwin.service" | sudo tee /etc/systemd/system/greentwin.service >/dev/null
 sudo systemctl daemon-reload
@@ -52,6 +52,7 @@ fi
 echo
 echo "끝. 확인:  curl http://localhost:8765/state     로그:  journalctl -u greentwin -f"
 echo "다른 컴퓨터에서 명령을 보낼 때는 그 컴퓨터의 config.env 에 이 Pi 주소를 적는다:  PI$N=http://$(hostname -I | cut -d' ' -f1):8765   (또는 http://$(hostname).local:8765)"
-[ "$N" = 1 ] && echo "부팅 설정을 바꿨으니 한 번 다시 켠다:  sudo reboot   (켜지는 동안 릴레이가 붙지 않는지 본다 — 12 V 는 아직 꽂지 않는다)" \
+echo "부팅 설정을 바꿨으니 한 번 다시 켠다:  sudo reboot"
+[ "$N" = 1 ] && echo "   (Pi ① 은 켜지는 동안 릴레이가 붙지 않는지 본다 — 12 V 는 아직 꽂지 않는다)" \
              && echo "다시 켜진 뒤 이 Pi 안에서 바로 확인한다:  cd $ROOT && ./check.sh"
 exit 0
