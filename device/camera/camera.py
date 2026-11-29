@@ -27,11 +27,25 @@ DATA = Path(E("DATA", "data")).resolve()
 SOWN = E("SOWN", "")
 ROTATE = int(E("ROTATE", "90"))     # 카메라를 세로로 달았다: 사진을 시계 방향으로 이만큼 돌려 세운다
 GREEN = float(E("GREEN", "0.05"))   # 식물로 보는 '초록 정도'. 배경이 섞이면 올리고, 잎이 빠지면 내린다
+MAX_TURN = 690                      # 스캔에서 시키는 각도의 끝 (24장). 이만큼 돌려도 자석을 못 만나면 멈춘다
+CAMS = {int(c) for c in (E("CAMS") or "0,1").replace(" ", "").split(",") if c in ("0", "1")} or {0, 1}   # 쓸 카메라: 0 = 아래(Pi ①) · 1 = 가운데(Pi ②)
 
 # 리그 치수 (cm) — docs/frame.html. 원점 = 회전축과 회전판 윗면이 만나는 점, y 가 위쪽
-CAM_DIST, CAM_Y, AIM_Y = 30.0, (16.0, 26.0), 24.0   # 축~렌즈 거리 · 렌즈 높이(아래, 가운데) · 두 카메라가 겨누는 높이
-FOV = 53.5                                          # 카메라 긴 변 화각 (5MP OV5647)
-SOIL_Y, POT_R, RIM_Y = 11.0, 7.6, 12.4              # 흙 높이 · 화분 테두리 반지름 · 테두리 높이
+def pair(name, default):
+    """config.env 의 '아래,가운데' 두 값 (하나만 적으면 둘 다 같게)."""
+    v = [float(x) for x in (E(name) or default).replace(" ", "").split(",") if x]
+    return (v[0], v[-1])
+
+
+# 카메라마다 (아래 c0, 가운데 c1) — config.env 에서 고친다
+CAM_DIST = pair("CAM_DIST", "30")     # 회전축 ~ 렌즈 거리
+CAM_Y = pair("CAM_Y", "16,26")        # 회전판 윗면 ~ 렌즈 높이
+AIM_Y = pair("AIM_Y", "24")           # 카메라 한가운데가 겨누는 높이 (판 가운데에 세운 자에서 사진 한가운데 눈금)
+FOV = pair("FOV", "53.5")             # 사진 긴 변의 화각: 5MP Rev 1.3(OV5647) 53.5 · Camera Module 3 66 · 3 Wide 102
+ASPECT = {0: 0.75, 1: 0.75}           # 사진 짧은 변 ÷ 긴 변 (4:3 = 0.75, 16:9 = 0.5625) — process() 가 사진에서 읽는다
+SOIL_Y = float(E("SOIL_Y") or 11.0)   # 회전판 윗면 ~ 하이드로볼(흙) 윗면 높이 — 키는 여기서부터 잰다
+POT_R = float(E("POT_R") or 7.6)      # 화분(컵) 윗면 반지름 = 윗지름 ÷ 2
+RIM_Y = float(E("RIM_Y") or 12.4)     # 회전판 윗면 ~ 화분(컵) 테두리 높이
 W, H, VOX = 240, 320, 0.25                          # 처리할 때 사진 크기 · 3D 한 칸(cm)
 
 
@@ -57,45 +71,58 @@ def ask(url, path, timeout=30):
 def shoot(out):
     """한 바퀴를 찍어 out 에 넣는다 (카메라 2대 = 24장) → 알릴 것(회전판이 밀렸는지, 카메라 한 대로 찍었는지)."""
     notes, lost = [], None                      # lost = 가운데 카메라(Pi ②)를 못 쓰는 까닭. 그러면 아래 카메라 12장으로 한다
-    try:
-        ask(PI2, "state", 5)
-    except Oops as e:
-        lost = str(e)
+    if 1 in CAMS:
+        try:
+            ask(PI2, "state", 5)
+        except Oops as e:
+            lost = str(e)
+        if lost and 0 not in CAMS:
+            raise Oops(f"가운데 카메라(Pi ②)만 쓰게 해 뒀는데(CAMS=1) Pi ② 가 안 보여요 — {lost}")
     ask(PI1, "hold?sec=300")                    # 스캔하는 동안 조명 켜고 팬 끄기 (5분 뒤 저절로 풀린다)
     try:
         ask(PI1, "home", 90)
         time.sleep(2)                           # 조명이 켜진 뒤 카메라 노출이 자리 잡게
-        for deg in range(0, 360, 30):
-            ask(PI1, f"goto?deg={deg}")
-            time.sleep(1)                       # 잎 흔들림이 멎게
-            (out / f"c0_{deg:03d}.jpg").write_bytes(ask(PI1, "photo"))
-            if not lost:
+        # 30° 씩 멈춰 찍으며 자석(원점)을 다시 만날 때까지 돈다. 모터는 '돌렸다'고만 알고 실제로 돈 만큼은 모른다(스텝을 놓친다)
+        # → 30° 를 믿지 않는다: 자석을 다시 만날 때까지 시킨 각도의 합(total)이 실제 한 바퀴(360°)다.
+        #    사진마다 실제 각도 = 시킨 각도 × 360 / total (turn.json). 밀려도 한 바퀴를 빠짐없이 찍는다 (밀리면 13장 이상)
+        deg, total = 0, None
+        while True:
+            if 0 in CAMS:
+                (out / f"c0_{deg:03d}.jpg").write_bytes(ask(PI1, "photo"))
+            if 1 in CAMS and not lost:
                 try:
                     (out / f"c1_{deg:03d}.jpg").write_bytes(ask(PI2, "photo"))
                 except Oops as e:
                     lost = str(e)
             print(f"  {deg}° 찍음", file=sys.stderr)
-        # 모터는 '돌렸다'고만 알지 실제로 돌았는지는 모른다. 그래서 끝에 원점 센서로 확인한다:
-        # 330° 까지 제대로 돌았으면 원점까지 딱 30° 남아 있어야 한다
-        # 덜 돌았으면(스텝을 놓쳤으면) 한 바퀴 동안 고르게 밀렸다고 보고, 사진마다 실제 각도를 고쳐 쓴다 (turn.json)
-        try:
-            back = ask(PI1, "home", 90)["moved_deg"]
-            if 10 <= back <= 120:
-                (out / "turn.json").write_text(json.dumps({"back_deg": back, "scale": round(360 / (330 + back), 4)}))
-                if abs(back - 30) > 5:
-                    notes.append(f"회전판이 덜 돌았어요 (360° 를 돌리는 데 {330 + back:g}° 만큼 시켜야 했어요) — 사진마다 실제 각도로 고쳐 계산했어요. "
-                                 "늘 그러면 pi/pi.py 의 STEP_S 를 키우세요 (느리게 = 힘이 세게)")
-            else:
-                notes.append(f"회전판이 많이 밀렸어요 (원점까지 30° 가 아니라 {back:g}° 남아 있었어요) — 3D 가 흐릴 수 있어요. "
+            if deg >= MAX_TURN:
+                break
+            r = ask(PI1, "step?deg=30", 30)
+            if r.get("home"):
+                total = deg + r["moved_deg"]
+                break
+            deg += 30
+            time.sleep(1)                       # 잎 흔들림이 멎게
+        if total is None:
+            for p in out.glob("c?_*.jpg"):      # 자석을 못 만났다: 한 바퀴가 얼마인지 모르니 처음 한 바퀴(시킨 각도)만 쓴다
+                if int(p.name[3:6]) >= 360:
+                    p.unlink()
+            notes.append(f"스캔하며 원점(자석)을 다시 만나지 못했어요 ({MAX_TURN + 30}° 를 시켰는데도) — 회전판이 실제로 도는지, 자석 · 센서를 보세요")
+        else:
+            (out / "turn.json").write_text(json.dumps({"total_deg": total, "scale": round(360 / total, 4)}))
+            if total > 480:
+                notes.append(f"회전판이 많이 밀렸어요 (한 바퀴에 {total:g}° 만큼 시켜야 했어요) — 자석 기준으로 고쳐 계산했지만 3D 가 흐릴 수 있어요. "
                              "화분이 가운데 있는지, 판이 어디 걸리지 않는지, 커플링을 보세요")
-        except Oops as e:
-            notes.append(f"스캔 뒤 원점을 다시 찾지 못했어요 — 회전판이 돌지 않은 것 같아요 ({e})")
+            elif abs(total - 360) > 15:
+                notes.append(f"회전판이 덜 돌았어요 (한 바퀴에 {total:g}° 만큼 시켜야 했어요) — 자석 기준으로 사진마다 실제 각도를 고쳐 계산했어요")
     finally:
         try:
             ask(PI1, "hold?sec=0")
         except Oops:
             pass
     if lost:
+        if 0 not in CAMS:
+            raise Oops(f"가운데 카메라(Pi ②) 사진을 한 바퀴 다 찍지 못했어요 — {lost}")
         for p in out.glob("c1_*.jpg"):          # 한 바퀴를 다 못 찍은 카메라의 사진은 쓰지 않는다 (보정이 틀어진다)
             p.unlink()
         notes.append(f"가운데 카메라(Pi ②)를 쓰지 못해 아래 카메라 한 대로만 3D 를 만들었어요 — {lost}")
@@ -105,8 +132,8 @@ def shoot(out):
 # ───────────── 사진 → 3D ─────────────
 def view(cam, deg):
     """회전판이 deg 도 돌았을 때, 식물 좌표의 점을 카메라 cam 좌표(x 오른쪽 · y 아래 · z 앞)로 옮기는 R, t."""
-    pos = np.array([0.0, CAM_Y[cam], CAM_DIST])
-    z = np.array([0.0, AIM_Y, 0.0]) - pos
+    pos = np.array([0.0, CAM_Y[cam], CAM_DIST[cam]])
+    z = np.array([0.0, AIM_Y[cam], 0.0]) - pos
     z /= np.linalg.norm(z)
     x = np.cross(z, [0.0, 1.0, 0.0])
     x /= np.linalg.norm(x)
@@ -125,8 +152,10 @@ def project(P, cam, deg):
     R, t = view(cam, deg)
     X = P @ R.T + t
     du, dv, tilt, zoom = FIX.get(cam, (0.0, 0.0, 0.0, 1.0))
-    f = zoom * (H / 2) / math.tan(math.radians(FOV) / 2)
-    x, y = f * X[:, 0] / X[:, 2], f * X[:, 1] / X[:, 2]
+    half = math.tan(math.radians(FOV[cam]) / 2)             # 긴 변(세로)의 반 화각. 짧은 변은 사진 비율만큼 좁다
+    fy = zoom * (H / 2) / half
+    fx = zoom * (W / 2) / (half * ASPECT[cam])               # 16:9 사진을 3:4 로 줄여도 맞게 가로 · 세로를 따로
+    x, y = fx * X[:, 0] / X[:, 2], fy * X[:, 1] / X[:, 2]
     return x + tilt * y + du + (W - 1) / 2, y - tilt * x + dv + (H - 1) / 2
 
 
@@ -273,13 +302,15 @@ def process(out, notes=()):
         im = Image.open(p).convert("RGB")
         if ROTATE:
             im = im.rotate(-ROTATE, expand=True)
+        ASPECT[int(p.name[1])] = min(im.size) / max(im.size)
         photos[(int(p.name[1]), int(p.name[3:6]))] = np.asarray(im.resize((W, H)))
     if len(photos) < 12:
         raise Oops(f"사진이 {len(photos)}장뿐이에요 (12장 이상 있어야 3D 를 만들어요)")
     masks = {k: plant_mask(v) for k, v in photos.items()}
     pts, colors, height, width = carve(photos, masks)
     write_ply(out / "cloud.ply", pts, colors)
-    sheet = Image.new("RGB", (12 * W // 2, 2 * H // 2))          # 점검용: 식물로 잡힌 곳만 밝게 보이는 사진 모음
+    cols = max(d for _, d in photos) // 30 + 1                   # 보통 12 (밀렸으면 13 이상)
+    sheet = Image.new("RGB", (cols * W // 2, 2 * H // 2))        # 점검용: 식물로 잡힌 곳만 밝게 보이는 사진 모음
     for (cam, deg), rgb in photos.items():
         dim = (rgb * np.where(masks[(cam, deg)][..., None], 1.0, 0.3)).astype(np.uint8)
         sheet.paste(Image.fromarray(dim).resize((W // 2, H // 2)), (deg // 30 * W // 2, cam * H // 2))
@@ -291,8 +322,8 @@ def process(out, notes=()):
         notes.append("배경이 식물로 잡혔어요 — masks.jpg 를 보고 config.env 의 GREEN 을 올리세요")
     if sum(m[0].any() or m[:, 0].any() or m[:, -1].any() for m in masks.values()) >= 3:
         notes.append("식물이 사진 밖으로 나가요 — 키 · 폭이 실제와 다를 수 있어요")
-    cm = CAM_DIST * 2 * math.tan(math.radians(FOV) / 2) / H             # 회전축 자리에서 1픽셀의 크기
-    align = {f"c{cam}": {"side_cm": round(du * cm, 1), "up_cm": round(-dv * cm, 1), "tilt_deg": round(math.degrees(tilt), 1)}
+    cm = {c: CAM_DIST[c] * 2 * math.tan(math.radians(FOV[c]) / 2) / H for c in (0, 1)}   # 회전축 자리에서 1픽셀의 크기
+    align = {f"c{cam}": {"side_cm": round(du * cm[cam], 1), "up_cm": round(-dv * cm[cam], 1), "tilt_deg": round(math.degrees(tilt), 1)}
              for cam, (du, dv, tilt, _) in FIX.items()}                 # 카메라가 얼마나 비뚤게 달렸는지 (보정한 값)
     for cam, a in align.items():
         if abs(a["side_cm"]) > 1.5 or abs(a["up_cm"]) > 1.4 or abs(a["tilt_deg"]) > 4:
@@ -342,5 +373,10 @@ if __name__ == "__main__":
                           "canopy_cm": meta["canopy_cm"], "json": str(out / "meta.json"),
                           "ply": str(out / "cloud.ply"), "notes": meta["notes"]}, ensure_ascii=False))
     except Exception as e:
+        try:                                        # 한 장도 못 찍고 멈춘 스캔은 빈 폴더를 남기지 않는다
+            if len(sys.argv) == 1 and not any(out.iterdir()):
+                out.rmdir()
+        except (NameError, OSError):
+            pass
         print(json.dumps({"ok": False, "error": str(e) if isinstance(e, Oops) else f"{type(e).__name__}: {e}"}, ensure_ascii=False))
         sys.exit(1)
